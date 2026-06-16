@@ -45,9 +45,10 @@ def main():
     print(f"Model: {MODEL}  |  device: {dev}")
     print(f"Dimension of ONE token's output distribution = vocab_size = {V}\n")
 
-    ids = tok.apply_chat_template(
+    text = tok.apply_chat_template(
         [{"role": "user", "content": PROMPT}],
-        add_generation_prompt=True, return_tensors="pt").to(dev)
+        tokenize=False, add_generation_prompt=True)
+    ids = tok(text, return_tensors="pt").input_ids.to(dev)
 
     dists = []
     with torch.inference_mode():

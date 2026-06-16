@@ -209,15 +209,16 @@ def dist_functionals(probs, torch):
 
 def run_one_problem(model, tok, torch, question, gold):
     device = next(model.parameters()).device
-    ids = tok.apply_chat_template(
+    text = tok.apply_chat_template(
         [{"role": "system", "content": SYSTEM_PROMPT},
          {"role": "user", "content": question}],
-        add_generation_prompt=True, return_tensors="pt").to(device)
-    prompt_len = ids.shape[1]
+        tokenize=False, add_generation_prompt=True)
+    enc = tok(text, return_tensors="pt").to(device)
+    prompt_len = enc.input_ids.shape[1]
 
     with torch.inference_mode():
         out = model.generate(
-            ids, do_sample=False, max_new_tokens=MAX_NEW_TOKENS,
+            **enc, do_sample=False, max_new_tokens=MAX_NEW_TOKENS,
             return_dict_in_generate=True, output_logits=True,
             pad_token_id=tok.eos_token_id)
 
