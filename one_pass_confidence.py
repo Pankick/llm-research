@@ -30,13 +30,14 @@ Run on the M4:
 
 import os, re, json, math, argparse, statistics
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 # ----------------------------- defaults ------------------------------------
 DEFAULT_MODEL  = "Qwen/Qwen2.5-0.5B-Instruct"
 MAX_NEW_TOKENS = 1024          # backstop only; the model should stop at EOS first
 TOPK_MASS_K    = 10
-OUT_DIR        = Path("results/one_pass")
+RESULTS_ROOT   = Path("results/one_pass")
 
 SYSTEM_PROMPT = (
     "You are a careful math tutor. Solve the problem step by step, then give the "
@@ -320,6 +321,8 @@ def main():
     ap.add_argument("--jsonl", default=None,
                     help="JSONL with {'question','answer'} per line (e.g. GSM-Symbolic export)")
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--tag", default=None,
+                    help="optional label appended to the run folder name")
     args = ap.parse_args()
 
     import torch
@@ -332,7 +335,6 @@ def main():
     print(f"Model: {args.model} | device: {device} | vocab: {model.config.vocab_size}")
 
     panel = load_panel(args)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
     rows = []
     for i, (q, gold) in enumerate(panel):
         r = run_one_problem(model, tok, torch, q, gold)
@@ -345,12 +347,39 @@ def main():
               f"{(m['ans_top1'] if m['ans_top1'] is not None else float('nan')):.3f}")
 
     report = evaluate(rows)
-    (OUT_DIR / "per_item.json").write_text(json.dumps(rows, indent=2))
-    (OUT_DIR / "report.json").write_text(json.dumps(report, indent=2))
+
+    # --- unique, self-describing run folder so no run is ever overwritten ---
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    model_short = args.model.split("/")[-1]
+    panel_name = Path(args.jsonl).stem if args.jsonl else "builtin"
+    parts = [ts, model_short, panel_name, f"n{len(panel)}"]
+    if args.tag:
+        parts.append(re.sub(r"[^A-Za-z0-9_-]+", "-", args.tag))
+    run_id = "_".join(parts)
+    run_dir = RESULTS_ROOT / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    acc = (report["n_correct"] / report["n_usable"]) if report["n_usable"] else None
+    meta = {
+        "run_id": run_id, "timestamp": ts, "model": args.model,
+        "panel": panel_name, "jsonl": args.jsonl, "limit": args.limit,
+        "tag": args.tag, "max_new_tokens": MAX_NEW_TOKENS,
+        "n_total": report["n_total"], "n_usable": report["n_usable"],
+        "n_correct": report["n_correct"], "n_incomplete": report["n_incomplete"],
+        "accuracy": round(acc, 4) if acc is not None else None,
+        "auroc": report["auroc"], "ece": report["ece"],
+    }
+    (run_dir / "per_item.json").write_text(json.dumps(rows, indent=2))
+    (run_dir / "report.json").write_text(json.dumps(report, indent=2))
+    (run_dir / "run_meta.json").write_text(json.dumps(meta, indent=2))
+    # append a one-line summary to a cross-run index for easy comparison
+    RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
+    with (RESULTS_ROOT / "runs_index.jsonl").open("a") as fh:
+        fh.write(json.dumps(meta) + "\n")
 
     print("\n==== one-pass confidence vs correctness ====")
     print(f"usable={report['n_usable']}  correct={report['n_correct']}  "
-          f"incomplete={report['n_incomplete']}")
+          f"incomplete={report['n_incomplete']}  acc={meta['accuracy']}")
     print(f"{'metric':<16}{'AUROC':>8}   mean(correct / wrong)")
     for name in METRIC_ORIENT:
         if name in report["auroc"]:
@@ -359,7 +388,8 @@ def main():
                   f"{mb['correct']} / {mb['wrong']}")
     if report["ece"]:
         print("ECE:", report["ece"])
-    print(f"\nsaved -> {OUT_DIR}/per_item.json , report.json")
+    print(f"\nsaved -> {run_dir}/  (per_item.json, report.json, run_meta.json)")
+    print(f"index  -> {RESULTS_ROOT}/runs_index.jsonl")
 
 if __name__ == "__main__":
     main()
