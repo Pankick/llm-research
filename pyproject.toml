@@ -1,0 +1,32 @@
+[project]
+name = "llm-research"
+version = "0.1.0"
+description = "LLM output stability and one-pass confidence-vs-correctness experiments (Qwen2.5, M4/MPS)."
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    # --- model / inference ---
+    "torch>=2.4",
+    "transformers>=4.46",
+    "accelerate>=1.0",
+    "sentence-transformers>=3.0",  # response embeddings / semantic metrics
+    "datasets>=3.0",               # GSM-Symbolic / GSM-Plus loading
+    # --- numerics / stats / time series ---
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "statsmodels>=0.14",           # ADF / KPSS / Ljung-Box
+    "ruptures>=1.1.9",             # PELT / CUSUM / kernel changepoint
+    "pandas>=2.2",
+    "matplotlib>=3.8",
+]
+
+# Optional tooling — install with:  uv sync --group notebook
+[dependency-groups]
+notebook = [
+    "jupyterlab>=4.2",
+    "ipykernel>=6.29",
+]
+
+# Treat this as an application/workspace, not an installable package
+# (no src/ layout, nothing to build).
+[tool.uv]
+package = false

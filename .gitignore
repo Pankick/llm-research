@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Virtual environment (recreated from uv.lock — do NOT commit)
+.venv/
+
+# uv.lock IS committed (it is the version-pin). Do not ignore it.
+
+# Experiment outputs / caches
+results/
+.cache/
+*.safetensors
+*.bin
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
