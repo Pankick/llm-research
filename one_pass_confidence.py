@@ -85,12 +85,30 @@ def normalize_num(s):
 NUM_RE = re.compile(r"[-+]?[\d,]*\.?\d+")
 
 def extract_answer(text):
-    """Prefer the number after the last '####'; else the last number in text."""
+    r"""Answer precedence: '#### <num>'  ->  LaTeX \boxed{...}  ->  last number.
+    The instruct models frequently ignore the '####' format and answer in
+    \boxed{}, so we read that explicitly instead of falling through to the
+    last-number heuristic (which mislabels e.g. '\boxed{156} ... 6 kilometers')."""
     m = re.findall(r"####\s*\$?\s*([-+]?[\d,]*\.?\d+)", text)
     if m:
         return normalize_num(m[-1])
+    b = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", text)
+    if b:
+        inner = re.sub(r"\\text\{[^}]*\}|\$|\\,|\s", "", b[-1])
+        n = NUM_RE.findall(inner)
+        if n:
+            return normalize_num(n[-1])
     nums = NUM_RE.findall(text)
     return normalize_num(nums[-1]) if nums else None
+
+def is_compute_tok(s):
+    """A generated token that carries computation: contains a digit or is an
+    arithmetic operator. Used to localize metrics to where the model is actually
+    producing numbers, away from near-deterministic LaTeX/formatting tokens."""
+    s = s.strip()
+    if not s:
+        return False
+    return bool(re.search(r"\d", s)) or s in {"+", "-", "*", "/", "=", "×", "÷", "−"}
 
 def locate_answer_steps(token_strings):
     """Given the per-step decoded token strings of the generation (token_strings[i]
@@ -184,6 +202,8 @@ METRIC_ORIENT = {
     "mean_entropy": -1, "max_entropy": -1, "mean_top1": +1, "min_top1": +1,
     "mean_margin": +1, "mean_topk_mass": +1, "seq_loglik_norm": +1,
     "ans_entropy": -1, "ans_top1": +1, "ans_margin": +1,
+    # anti-dilution: localized to numeric tokens + hesitation rate
+    "num_entropy": -1, "num_min_top1": +1, "low_conf_frac": -1,
 }
 
 # =====================================================================
@@ -266,6 +286,15 @@ def run_one_problem(model, tok, torch, question, gold):
         metrics["ans_margin"]  = statistics.mean(per_step[i]["margin"] for i in ans_steps)
     else:
         metrics["ans_entropy"] = metrics["ans_top1"] = metrics["ans_margin"] = None
+
+    # anti-dilution metrics: localize to numeric/operator tokens + hesitation rate
+    num_idx = [i for i, s in enumerate(tok_strings) if is_compute_tok(s)]
+    metrics["num_entropy"]  = (statistics.mean(per_step[i]["entropy"] for i in num_idx)
+                               if num_idx else None)
+    metrics["num_min_top1"] = (min(per_step[i]["top1"] for i in num_idx)
+                               if num_idx else None)
+    metrics["low_conf_frac"] = (sum(1 for s in per_step if s["top1"] < 0.5) / len(per_step)
+                                if per_step else None)
 
     return {
         "gold": gold, "pred": pred, "correct": bool(correct),
