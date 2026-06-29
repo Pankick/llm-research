@@ -110,6 +110,22 @@ def is_compute_tok(s):
         return False
     return bool(re.search(r"\d", s)) or s in {"+", "-", "*", "/", "=", "×", "÷", "−"}
 
+def topk_entropies(sorted_probs):
+    """Two top-k entropy variants (bits) from a DESCENDING list of head probs.
+    - trunc_entropy_k: the head's own contribution to the full Shannon entropy,
+      with the ~151K-token tail dropped (kills tail float-jitter; <= full entropy).
+    - head_entropy_k: entropy of the top-k AFTER renormalizing them to sum to 1
+      (how evenly mass is split among the top candidates; range [0, log2 k])."""
+    def trunc(k):
+        return -sum(p * math.log2(p + 1e-12) for p in sorted_probs[:k])
+    def head(k):
+        q = sorted_probs[:k]; s = sum(q) + 1e-12
+        return -sum((p / s) * math.log2(p / s + 1e-12) for p in q)
+    return {
+        "trunc_entropy_10": trunc(10), "trunc_entropy_20": trunc(20),
+        "head_entropy_10":  head(10),  "head_entropy_20":  head(20),
+    }
+
 def locate_answer_steps(token_strings):
     """Given the per-step decoded token strings of the generation (token_strings[i]
     is the text of generated token i), return the step indices that make up the
@@ -204,6 +220,9 @@ METRIC_ORIENT = {
     "ans_entropy": -1, "ans_top1": +1, "ans_margin": +1,
     # anti-dilution: localized to numeric tokens + hesitation rate
     "num_entropy": -1, "num_min_top1": +1, "low_conf_frac": -1,
+    # top-k head entropy: tail-stripped (trunc) vs renormalized (head)
+    "trunc_entropy_10": -1, "trunc_entropy_20": -1,
+    "head_entropy_10": -1, "head_entropy_20": -1,
 }
 
 # =====================================================================
@@ -219,14 +238,15 @@ def dist_functionals(probs, torch):
     """Scalar functionals of one full next-token distribution (probs: (V,))."""
     p = probs
     H = -(p * torch.log2(p + 1e-12)).sum().item()
-    top2 = torch.topk(p, max(TOPK_MASS_K, 2))
-    vals = top2.values
-    return {
+    vals = torch.topk(p, max(TOPK_MASS_K, 20)).values   # top-20 probs, descending
+    out = {
         "entropy": H,
         "top1": vals[0].item(),
         "margin": (vals[0] - vals[1]).item(),
         "topk_mass": vals[:TOPK_MASS_K].sum().item(),
     }
+    out.update(topk_entropies(vals.tolist()))
+    return out
 
 def run_one_problem(model, tok, torch, question, gold):
     device = next(model.parameters()).device
@@ -277,6 +297,10 @@ def run_one_problem(model, tok, torch, question, gold):
         "mean_margin":    agg("margin", statistics.mean),
         "mean_topk_mass": agg("topk_mass", statistics.mean),
         "seq_loglik_norm": (statistics.mean(chosen_lp) if chosen_lp else None),
+        "trunc_entropy_10": agg("trunc_entropy_10", statistics.mean),
+        "trunc_entropy_20": agg("trunc_entropy_20", statistics.mean),
+        "head_entropy_10":  agg("head_entropy_10", statistics.mean),
+        "head_entropy_20":  agg("head_entropy_20", statistics.mean),
     }
     # answer-localized metrics
     ans_steps = locate_answer_steps(tok_strings)
