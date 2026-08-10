@@ -39,7 +39,7 @@ def main():
     dev = get_device()
     tok = AutoTokenizer.from_pretrained(MODEL)
     model = AutoModelForCausalLM.from_pretrained(
-        MODEL, torch_dtype=torch.bfloat16).to(dev).eval()
+        MODEL, dtype=torch.bfloat16).to(dev).eval()
 
     V = model.config.vocab_size
     print(f"Model: {MODEL}  |  device: {dev}")

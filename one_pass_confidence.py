@@ -28,16 +28,18 @@ Run on the M4:
     python3 one_pass_confidence.py --model Qwen/Qwen2.5-1.5B-Instruct
 """
 
-import os, re, json, math, argparse, statistics
+import os, re, json, math, argparse, statistics, hashlib
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
 # ----------------------------- defaults ------------------------------------
-DEFAULT_MODEL  = "Qwen/Qwen2.5-0.5B-Instruct"
-MAX_NEW_TOKENS = 1024          # backstop only; the model should stop at EOS first
-TOPK_MASS_K    = 10
-RESULTS_ROOT   = Path("results/one_pass")
+DEFAULT_MODEL       = "Qwen/Qwen2.5-0.5B-Instruct"
+MAX_NEW_TOKENS      = 1024          # backstop only; the model should stop at EOS first
+TOPK_MASS_K         = 10
+DEFAULT_TEMPERATURE = 0.8           # only used when --sample is set
+DEFAULT_TOP_P       = 0.95          # only used when --sample is set
+RESULTS_ROOT        = Path("results/one_pass")
 
 SYSTEM_PROMPT = (
     "You are a careful math tutor. Solve the problem step by step, then give the "
@@ -213,6 +215,16 @@ def ece(confidences, labels, n_bins=10):
         err += (len(b) / total) * abs(acc - conf)
     return err
 
+def derive_seed(experiment_seed, item_index, sample_index):
+    """Deterministic per-run seed in [0, 2**32), derived from a master
+    experiment seed plus the item/sample indices. Uses sha256 rather than the
+    builtin hash() (which is randomized per-process unless PYTHONHASHSEED is
+    fixed) so the same (experiment_seed, item_index, sample_index) always maps
+    to the same seed, in this process or any other."""
+    key = f"{experiment_seed}:{item_index}:{sample_index}".encode()
+    digest = hashlib.sha256(key).digest()
+    return int.from_bytes(digest[:4], "big")
+
 # metric orientation: name -> +1 if higher means MORE confident, else -1
 METRIC_ORIENT = {
     "mean_entropy": -1, "max_entropy": -1, "mean_top1": +1, "min_top1": +1,
@@ -248,7 +260,9 @@ def dist_functionals(probs, torch):
     out.update(topk_entropies(vals.tolist()))
     return out
 
-def run_one_problem(model, tok, torch, question, gold):
+def run_one_problem(model, tok, torch, question, gold, dump_k=None,
+                     do_sample=False, temperature=DEFAULT_TEMPERATURE,
+                     top_p=DEFAULT_TOP_P, seed=None):
     device = next(model.parameters()).device
     text = tok.apply_chat_template(
         [{"role": "system", "content": SYSTEM_PROMPT},
@@ -257,11 +271,29 @@ def run_one_problem(model, tok, torch, question, gold):
     enc = tok(text, return_tensors="pt").to(device)
     prompt_len = enc.input_ids.shape[1]
 
+    gen_kwargs = dict(
+        max_new_tokens=MAX_NEW_TOKENS, return_dict_in_generate=True,
+        output_logits=True, pad_token_id=tok.eos_token_id)
+    if do_sample:
+        # `generate()` has no top-level `generator` kwarg (confirmed against
+        # a real run: transformers raises "not used by the model" if you pass
+        # one) -- reproducibility instead comes from seeding the global RNG
+        # immediately before this call. Each run_one_problem() call re-seeds
+        # right before its own generate(), so this stays per-run-reproducible
+        # even inside a loop of many calls.
+        if seed is not None:
+            torch.manual_seed(seed)
+            if torch.backends.mps.is_available():
+                try:
+                    torch.mps.manual_seed(seed)
+                except AttributeError:
+                    pass  # older torch without a separate MPS seed hook
+        gen_kwargs.update(do_sample=True, temperature=temperature, top_p=top_p)
+    else:
+        gen_kwargs.update(do_sample=False)
+
     with torch.inference_mode():
-        out = model.generate(
-            **enc, do_sample=False, max_new_tokens=MAX_NEW_TOKENS,
-            return_dict_in_generate=True, output_logits=True,
-            pad_token_id=tok.eos_token_id)
+        out = model.generate(**enc, **gen_kwargs)
 
     gen_ids = out.sequences[0, prompt_len:].tolist()
     step_logits = out.logits                      # tuple len = #generated tokens
@@ -273,6 +305,7 @@ def run_one_problem(model, tok, torch, question, gold):
 
     # per-step full-distribution functionals + chosen-token logprob
     per_step, chosen_lp, tok_strings = [], [], []
+    dump_probs, dump_ids = [], []
     for i, tid in enumerate(core):
         logits = step_logits[i][0].float()
         probs = torch.softmax(logits, dim=-1)
@@ -280,6 +313,10 @@ def run_one_problem(model, tok, torch, question, gold):
         lp = torch.log_softmax(logits, dim=-1)[tid].item()
         chosen_lp.append(lp)
         tok_strings.append(tok.decode([tid]))
+        if dump_k:
+            tk = torch.topk(probs, dump_k)
+            dump_probs.append([round(v, 6) for v in tk.values.tolist()])
+            dump_ids.append(tk.indices.tolist())
 
     text = tok.decode(core, skip_special_tokens=True)
     pred = extract_answer(text)
@@ -320,12 +357,25 @@ def run_one_problem(model, tok, torch, question, gold):
     metrics["low_conf_frac"] = (sum(1 for s in per_step if s["top1"] < 0.5) / len(per_step)
                                 if per_step else None)
 
-    return {
+    row = {
         "gold": gold, "pred": pred, "correct": bool(correct),
         "incomplete": bool(incomplete), "finished_eos": bool(finished),
         "n_tokens": len(core), "answer_steps": len(ans_steps),
         "metrics": metrics, "text": text,
+        "do_sample": bool(do_sample),
+        "temperature": temperature if do_sample else None,
+        "top_p": top_p if do_sample else None,
+        "seed": seed,
     }
+    if dump_k:
+        num_set, ans_set = set(num_idx), set(ans_steps)
+        L = len(core)
+        row["_topk"] = {
+            "probs": dump_probs, "ids": dump_ids,
+            "is_num": [i in num_set for i in range(L)],
+            "is_ans": [i in ans_set for i in range(L)],
+        }
+    return row
 
 def evaluate(rows):
     """AUROC (correct vs wrong, excluding incompletes) + ECE for prob-like metrics."""
@@ -368,6 +418,41 @@ def load_panel(args):
     panel = BUILTIN_PANEL
     return panel[: args.limit] if args.limit else panel
 
+def save_topk_npz(path, rows, K):
+    """Dump the per-step top-K probability matrix for offline method exploration.
+    Arrays are padded to the longest generation; `lengths` gives the true L per item.
+    Contents: top_probs [N, Lmax, K] float32, top_ids [N, Lmax, K] int32 (pad -1),
+    is_num / is_ans [N, Lmax] bool, lengths [N], correct / incomplete [N] bool,
+    gold / pred [N] float (NaN if non-numeric), K scalar."""
+    import numpy as np
+    N = len(rows)
+    Ls = [len(r["_topk"]["probs"]) if "_topk" in r else 0 for r in rows]
+    Lmax = max(Ls) if Ls else 0
+    top_probs = np.zeros((N, Lmax, K), dtype=np.float32)
+    top_ids   = np.full((N, Lmax, K), -1, dtype=np.int32)
+    is_num    = np.zeros((N, Lmax), dtype=bool)
+    is_ans    = np.zeros((N, Lmax), dtype=bool)
+    for n, r in enumerate(rows):
+        tk = r.get("_topk")
+        if not tk:
+            continue
+        L = len(tk["probs"])
+        top_probs[n, :L, :] = np.asarray(tk["probs"], dtype=np.float32)
+        top_ids[n, :L, :]   = np.asarray(tk["ids"], dtype=np.int32)
+        is_num[n, :L] = np.asarray(tk["is_num"], dtype=bool)
+        is_ans[n, :L] = np.asarray(tk["is_ans"], dtype=bool)
+    def numarr(key):
+        return np.array([r[key] if isinstance(r[key], (int, float)) else np.nan
+                         for r in rows], dtype=np.float64)
+    np.savez_compressed(
+        path, top_probs=top_probs, top_ids=top_ids,
+        lengths=np.asarray(Ls, dtype=np.int32), is_num=is_num, is_ans=is_ans,
+        correct=np.array([r["correct"] for r in rows], dtype=bool),
+        incomplete=np.array([r["incomplete"] for r in rows], dtype=bool),
+        gold=numarr("gold"), pred=numarr("pred"), K=np.int32(K),
+        problem_id=np.array([r.get("problem_id", i) for i, r in enumerate(rows)], dtype=np.int32),
+        sample_index=np.array([r.get("sample_index", 0) for r in rows], dtype=np.int32))
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=DEFAULT_MODEL)
@@ -376,6 +461,16 @@ def main():
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--tag", default=None,
                     help="optional label appended to the run folder name")
+    ap.add_argument("--dump-topk", type=int, default=None, metavar="K",
+                    help="also save a per-step top-K probability matrix to topk_matrix.npz")
+    ap.add_argument("--sample", action="store_true",
+                    help="stochastic sampling (do_sample=True) instead of greedy decoding")
+    ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
+    ap.add_argument("--top-p", type=float, default=DEFAULT_TOP_P)
+    ap.add_argument("--n-samples-per-item", type=int, default=1,
+                    help="generations per panel item when --sample is set (ignored otherwise)")
+    ap.add_argument("--experiment-seed", type=int, default=0,
+                    help="master seed; per-run seeds derive from this + item/sample index")
     args = ap.parse_args()
 
     import torch
@@ -384,20 +479,26 @@ def main():
     device = get_device(torch)
     tok = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(
-        args.model, torch_dtype=torch.bfloat16).to(device).eval()
+        args.model, dtype=torch.bfloat16).to(device).eval()
     print(f"Model: {args.model} | device: {device} | vocab: {model.config.vocab_size}")
 
     panel = load_panel(args)
+    n_samples = args.n_samples_per_item if args.sample else 1
     rows = []
     for i, (q, gold) in enumerate(panel):
-        r = run_one_problem(model, tok, torch, q, gold)
-        rows.append(r)
-        flag = "INCOMPLETE" if r["incomplete"] else ("OK " if r["correct"] else "wrong")
-        m = r["metrics"]
-        print(f"[{i+1}/{len(panel)}] {flag} pred={r['pred']} gold={gold} "
-              f"| n_tok={r['n_tokens']} ans_steps={r['answer_steps']} "
-              f"| meanH={m['mean_entropy']:.2f} ans_top1="
-              f"{(m['ans_top1'] if m['ans_top1'] is not None else float('nan')):.3f}")
+        for s in range(n_samples):
+            seed = derive_seed(args.experiment_seed, i, s) if args.sample else None
+            r = run_one_problem(model, tok, torch, q, gold, dump_k=args.dump_topk,
+                                 do_sample=args.sample, temperature=args.temperature,
+                                 top_p=args.top_p, seed=seed)
+            r["problem_id"], r["sample_index"] = i, s
+            rows.append(r)
+            flag = "INCOMPLETE" if r["incomplete"] else ("OK " if r["correct"] else "wrong")
+            m = r["metrics"]
+            print(f"[{i+1}/{len(panel)} s{s+1}/{n_samples}] {flag} pred={r['pred']} gold={gold} "
+                  f"| n_tok={r['n_tokens']} ans_steps={r['answer_steps']} "
+                  f"| meanH={m['mean_entropy']:.2f} ans_top1="
+                  f"{(m['ans_top1'] if m['ans_top1'] is not None else float('nan')):.3f}")
 
     report = evaluate(rows)
 
@@ -406,6 +507,8 @@ def main():
     model_short = args.model.split("/")[-1]
     panel_name = Path(args.jsonl).stem if args.jsonl else "builtin"
     parts = [ts, model_short, panel_name, f"n{len(panel)}"]
+    if n_samples > 1:
+        parts.append(f"k{n_samples}")
     if args.tag:
         parts.append(re.sub(r"[^A-Za-z0-9_-]+", "-", args.tag))
     run_id = "_".join(parts)
@@ -417,11 +520,22 @@ def main():
         "run_id": run_id, "timestamp": ts, "model": args.model,
         "panel": panel_name, "jsonl": args.jsonl, "limit": args.limit,
         "tag": args.tag, "max_new_tokens": MAX_NEW_TOKENS,
+        "do_sample": args.sample,
+        "temperature": args.temperature if args.sample else None,
+        "top_p": args.top_p if args.sample else None,
+        "n_samples_per_item": n_samples,
+        "experiment_seed": args.experiment_seed if args.sample else None,
         "n_total": report["n_total"], "n_usable": report["n_usable"],
         "n_correct": report["n_correct"], "n_incomplete": report["n_incomplete"],
         "accuracy": round(acc, 4) if acc is not None else None,
         "auroc": report["auroc"], "ece": report["ece"],
     }
+    if args.dump_topk:
+        save_topk_npz(run_dir / "topk_matrix.npz", rows, args.dump_topk)
+        for r in rows:
+            r.pop("_topk", None)
+        print(f"topk   -> {run_dir}/topk_matrix.npz  "
+              f"(top_probs[N,Lmax,{args.dump_topk}], top_ids, is_num, is_ans, correct, gold)")
     (run_dir / "per_item.json").write_text(json.dumps(rows, indent=2))
     (run_dir / "report.json").write_text(json.dumps(report, indent=2))
     (run_dir / "run_meta.json").write_text(json.dumps(meta, indent=2))
